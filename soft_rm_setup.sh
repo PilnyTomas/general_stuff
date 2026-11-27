@@ -21,9 +21,12 @@
 #      soft-deleted items whose index entry is older than 30 days.
 #   5. `srm` on something already named .*.<ts>.delete deletes it for real
 #      (this is how you purge by hand), and is logged as PURGED.
-#   6. rm-style flags are accepted but ignored (-r -f -i -v ...), except:
+#   6. `srm --restore path` restores the newest matching soft-deleted version;
+#      it refuses to overwrite an existing destination.
+#   7. rm-style flags are accepted but ignored (-r -f -i -v ...), except:
 #      -f silences "no such file" errors, -v prints "removed 'x'",
 #      -d / no -r behave like GNU rm for directories (error unless -r/-d).
+#      -h / --help show srm help; --version reports the underlying rm version.
 #
 # USAGE
 #   bash soft_rm_setup.sh install      install `srm`, logs, and weekly cron
@@ -33,7 +36,7 @@
 #   bash soft_rm_setup.sh status       show what is installed
 #   bash soft_rm_setup.sh purge        run the 30-day purge right now
 #
-#   Restore a file:     mv .file.ext.<ts>.delete file.ext
+#   Restore latest:     srm --restore file.ext
 #   Real delete now:    srm .file.ext.<ts>.delete (or /usr/bin/rm.real file)
 #   Who deleted what:   sudo grep 'file=.*name' /var/log/rm-audit.log
 #   Change retention:   edit RM_SOFTDELETE_DAYS in /etc/cron.d/rm-purge
@@ -48,6 +51,7 @@
 #   - Logs are world-appendable (so every user's rm can write), hence forgeable.
 #   - In WSL, cron runs only while the WSL VM is up.
 #   - Names near the 255-byte limit cannot be renamed (~27 chars are added).
+#   - --restore chooses the newest timestamp matching the requested path.
 #
 # SAFETY
 #   Nothing is overwritten without a backup. Backups go to
@@ -61,6 +65,7 @@ set -euo pipefail   # stop on any error, undefined variable, or failed pipe
 RM_BIN=/usr/bin/rm                          # the path of the system rm
 RM_REAL=/usr/bin/rm.real                    # where dpkg-divert moves the original
 SRM_BIN=/usr/local/bin/srm                  # standalone soft-remove command
+MAN_FILE=/usr/local/share/man/man1/srm.1     # srm manual page
 AUDIT_LOG=/var/log/rm-audit.log             # detailed trace of every rm call
 INDEX_LOG=/var/log/rm-softdeleted.log       # list of soft-deleted files (for purge)
 LOCK=/var/lib/rm-softdelete.lock            # serializes writes to the index
@@ -70,6 +75,16 @@ BACKUPS=/usr/local/share/rm-wrapper-backups # every replaced file is copied here
 
 # ---- Become root (the setup writes to /usr/bin, /etc, /var) -----------------
 # If not root, re-run this same script via sudo with the same arguments.
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  printf 'Usage: %s {install|use-srm-for-rm|restore-system-rm|status|purge|uninstall}\n' "$0"
+  printf '  install             Install srm, its man page, and weekly purge job\n'
+  printf '  use-srm-for-rm      Route system rm through srm\n'
+  printf '  restore-system-rm   Restore the original system rm\n'
+  printf '  status              Show installation and rm routing status\n'
+  printf '  purge               Run the expired soft-delete purge now\n'
+  printf '  uninstall           Remove srm setup; keep logs and deleted files\n'
+  exit 0
+fi
 if [ "$(id -u)" -ne 0 ]; then exec sudo -- bash "$0" "$@"; fi
 
 # ---- Helper: back up a file before it is replaced ---------------------------
@@ -124,14 +139,55 @@ L=/var/log/rm-audit.log
 I=/var/log/rm-softdeleted.log
 LOCK=/var/lib/rm-softdelete.lock
 
-# --help / --version: pass straight to the real rm (before any "--").
+# Keep rm's help behavior when this wrapper is used for interception.
+if [ "${0##*/}" != srm ]; then
+  for a in "$@"; do
+    [ "$a" = "--" ] && break
+    case "$a" in
+      --help|--version) exec "$REAL" "$@";;
+      -h) exec "$REAL" --help;;
+    esac
+  done
+fi
 for a in "$@"; do
   [ "$a" = "--" ] && break
-  case "$a" in --help|--version) exec "$REAL" "$@";; esac
+  case "$a" in
+    --version) exec "$REAL" --version;;
+    -h|--help) cat <<'HELP_EOF'
+srm - soft-delete files by renaming them in place
+
+Usage:
+  srm [RM-OPTIONS]... FILE...
+  srm --restore FILE
+  srm --restore FILE.delete
+  srm --restore FILE.delete/
+  srm -h | --help
+
+Normal use renames each file to .NAME.UTC-TIMESTAMP.delete in the same
+directory. Directories require -r/--recursive. Deleted items are retained
+for 30 days, then purged by the weekly job.
+
+Recovery:
+  srm --restore path/to/file
+Restores the newest matching soft-deleted version to the original path.
+  srm --restore path/to/.file.timestamp.delete
+Restores that exact soft-deleted object. Both forms refuse to overwrite an
+existing destination.
+
+Other:
+  srm -v FILE     Print each soft-delete
+  srm --help      Show this help
+  srm FILE.delete Permanently purge a soft-deleted item
+
+Installer commands: bash soft_rm_setup.sh --help
+See: man srm
+HELP_EOF
+    exit 0;;
+  esac
 done
 
 # ---- Parse arguments: collect file names, remember the flags that matter ----
-files=(); end=0; force=0; rec=0; dflag=0; verb=0
+files=(); end=0; force=0; rec=0; dflag=0; verb=0; restore=0
 for a in "$@"; do
   if [ $end -eq 0 ]; then
     # "--" ends option parsing; everything after it is a file name.
@@ -140,6 +196,7 @@ for a in "$@"; do
     if [[ "$a" == --* ]]; then
       case "$a" in
         --force) force=1;; --recursive) rec=1;; --dir) dflag=1;; --verbose) verb=1;;
+        --restore) restore=1;;
       esac
       continue
     fi
@@ -155,6 +212,12 @@ for a in "$@"; do
   files+=("$a")          # anything else is a file/dir to soft-delete
 done
 
+if [ "$restore" -eq 1 ] && [ ${#files[@]} -ne 1 ]; then
+  echo "srm: --restore requires exactly one original or soft-deleted path" >&2; exit 2
+fi
+if [ "$restore" -eq 1 ] && { [ "$#" -ne 2 ] || [ "$1" != --restore ]; }; then
+  echo "srm: --restore must be used alone as: srm --restore FILE" >&2; exit 2
+fi
 # No file given: like GNU rm, silent success with -f, error otherwise.
 [ ${#files[@]} -eq 0 ] && { [ $force -eq 1 ] && exit 0; echo "rm: missing operand" >&2; exit 1; }
 
@@ -171,7 +234,7 @@ done
 
 me=$(id -un); rc=0
 # Pattern of an already soft-deleted name: .<name>.<UTC ts>[-n].delete
-pat='^\..+\.[0-9]{8}T[0-9]{6}Z(-[0-9]+)?\.delete$'
+pat='^\.(.*)\.([0-9]{8}T[0-9]{6}Z)(-[0-9]+)?\.delete$'
 
 # Write one line to the audit log. Failure to log never blocks the delete.
 log(){
@@ -201,6 +264,62 @@ for f in "${files[@]}"; do
     rc=1; continue
   fi
   # Does not exist: log it, error unless -f.
+  if [ "$restore" -eq 1 ]; then
+    restore_dir=${f%/*}; restore_base=${f##*/}
+    [ "$restore_dir" = "$f" ] && restore_dir=.
+    if [ ! -d "$restore_dir" ]; then
+      st=RESTORE_PARENT_MISSING; log "$@"
+      echo "srm: parent directory does not exist for '$f'" >&2
+      rc=1; continue
+    fi
+    dir=$(realpath -e -- "$restore_dir")
+    restore_base=${restore_base%/}
+    if [[ "$restore_base" =~ $pat ]]; then
+      selected="$dir/$restore_base"
+      original_base=${BASH_REMATCH[1]}
+      abs="$dir/$original_base"
+      if [ ! -e "$selected" ] && [ ! -L "$selected" ]; then
+        st=RESTORE_SOURCE_MISSING; log "$@"
+        echo "srm: soft-deleted object does not exist: '$selected'" >&2
+        rc=1; continue
+      fi
+    else
+      abs="$dir/$restore_base"
+      base=${abs##*/}; prefix=".$base."; selected=; selected_ts=; selected_n=-1
+      for candidate in "$dir"/.*.delete; do
+        [ -e "$candidate" ] || [ -L "$candidate" ] || continue
+        candidate_base=${candidate##*/}
+        [[ "$candidate_base" == "$prefix"* ]] || continue
+        suffix=${candidate_base#"$prefix"}
+        if [[ "$suffix" =~ ^([0-9]{8}T[0-9]{6}Z)(-([0-9]+))?\.delete$ ]]; then
+          candidate_ts=${BASH_REMATCH[1]}; candidate_n=${BASH_REMATCH[3]:-0}
+          candidate_n=$((10#$candidate_n))
+          if [[ "$candidate_ts" > "$selected_ts" ]] ||
+             { [[ "$candidate_ts" == "$selected_ts" ]] && (( candidate_n > selected_n )); }; then
+            selected=$candidate; selected_ts=$candidate_ts; selected_n=$candidate_n
+          fi
+        fi
+      done
+      if [ -z "$selected" ]; then
+        st=NO_SOFTDELETED_MATCH; log "$@"
+        echo "srm: no soft-deleted version found for '$abs'" >&2
+        rc=1; continue
+      fi
+    fi
+    if [ -e "$abs" ] || [ -L "$abs" ]; then
+      st=RESTORE_DEST_EXISTS; log "$@"
+      echo "srm: cannot restore to '$abs': destination already exists" >&2
+      rc=1; continue
+    fi
+    dst=$selected
+    if mv -nT -- "$selected" "$abs" && { [ ! -e "$selected" ] && [ ! -L "$selected" ]; }; then
+      st=RESTORED; [ "$verb" -eq 1 ] && echo "restored '$selected' to '$abs'"
+    else
+      st=RESTORE_FAILED; rc=1
+      echo "srm: failed to restore '$selected' to '$abs'" >&2
+    fi
+    log "$@"; continue
+  fi
   if [ ! -e "$f" ] && [ ! -L "$f" ]; then
     st=MISSING; log "$@"
     [ $force -eq 0 ] && { echo "rm: cannot remove '$f': No such file or directory" >&2; rc=1; }
@@ -297,12 +416,92 @@ cat "$keep" >"$I"                           # replace index with surviving entri
 PURGE_EOF
 }
 
+write_man_page() {
+cat > "$1" <<'MAN_EOF'
+.TH SRM 1 "November 2026" "srm" "User Commands"
+.SH NAME
+srm \- soft-delete files by renaming them in place
+.SH SYNOPSIS
+.B srm
+[\fIOPTIONS\fR] \fIFILE\fR...
+.br
+.B srm --restore
+\fIFILE\fR
+.br
+.B srm --restore
+\fIFILE.delete\fR
+.br
+.B srm -h | --help
+.SH DESCRIPTION
+By default, srm renames each file to a hidden name in the same directory:
+.I .NAME.YYYYMMDDTHHMMSSZ.delete
+It does not immediately remove the file contents. A weekly purge permanently
+removes indexed soft-deleted items older than 30 days.
+.PP
+Directories require \fB-r\fR or \fB--recursive\fR. Existing soft-deleted names
+passed to srm are permanently removed.
+.SH OPTIONS
+.TP
+.B --restore
+Restore the newest matching soft-deleted version of the specified original
+path, or restore the exact object when given its .delete path. The destination
+must not already exist. This option takes exactly one path and does not combine
+with rm-style options.
+.TP
+.B -h, --help
+Display concise usage information.
+.TP
+.B --version
+Display the underlying rm version.
+.TP
+.B -r, -R, --recursive
+Soft-delete directories recursively (by renaming the directory).
+.TP
+.B -d, --dir
+Allow soft-deleting an empty directory without -r.
+.TP
+.B -f, --force
+Ignore missing files.
+.TP
+.B -v, --verbose
+Print each soft-delete or restoration.
+.PP
+Other rm-style options are accepted but ignored. They do not change the
+soft-delete behavior.
+.SH EXAMPLES
+.TP
+srm report.txt
+Soft-delete report.txt.
+.TP
+srm --restore report.txt
+Restore the newest soft-deleted version of report.txt.
+.TP
+srm --restore ./old/report.txt
+Restore the newest version to ./old/report.txt; parent directories must exist.
+.TP
+srm --restore .report.txt.20261112T103750Z.delete
+Restore that exact soft-deleted version as report.txt.
+.TP
+srm .report.txt.YYYYMMDDTHHMMSSZ.delete
+Permanently remove that soft-deleted item now.
+.SH FILES
+.TP
+.I /var/log/rm-softdeleted.log
+Index used by the automatic purge.
+.TP
+.I /var/log/rm-audit.log
+Audit log of srm operations.
+.SH SEE ALSO
+rm(1)
+MAN_EOF
+}
+
 # =============================================================================
 # Install the standalone srm command. This does not alter /usr/bin/rm.
 # =============================================================================
 do_install() {
-  tmp_w=$(mktemp); tmp_p=$(mktemp)          # scratch files for the new scripts
-  write_wrapper "$tmp_w"; write_purge "$tmp_p"
+  tmp_w=$(mktemp); tmp_p=$(mktemp); tmp_m=$(mktemp) # scratch files for installed files
+  write_wrapper "$tmp_w"; write_purge "$tmp_p"; write_man_page "$tmp_m"
   configure_git_excludes
 
   # Create logs and lock only if missing. 622 = everyone can append (needed so
@@ -312,13 +511,14 @@ do_install() {
   [ -e "$LOCK" ]      || install -m 666 /dev/null "$LOCK"
 
   # Install srm separately; the system rm remains untouched until use-srm-for-rm.
-  backup "$SRM_BIN"; backup "$PURGE_BIN"; backup "$CRON_FILE"
+  backup "$SRM_BIN"; backup "$PURGE_BIN"; backup "$CRON_FILE"; backup "$MAN_FILE"
   install -m 755 "$tmp_w" "$SRM_BIN"
   if is_diverted; then
     backup "$RM_BIN"
     install -m 755 "$SRM_BIN" "$RM_BIN"
   fi
   install -m 755 "$tmp_p" "$PURGE_BIN"      # the weekly purge script
+  install -D -m 644 "$tmp_m" "$MAN_FILE"
 
   # Cron schedule: Sundays 03:00 as root. RM_SOFTDELETE_DAYS sets retention.
   printf 'SHELL=/bin/bash\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nRM_SOFTDELETE_DAYS=30\n0 3 * * 0 root %s\n' \
@@ -331,7 +531,7 @@ do_install() {
   else service cron start; echo "NOTE: no systemd, so cron will not auto-start with WSL"; fi
 
   real_rm=$RM_BIN; is_diverted && real_rm=$RM_REAL
-  "$real_rm" -f "$tmp_w" "$tmp_p"
+  "$real_rm" -f "$tmp_w" "$tmp_p" "$tmp_m"
 
   # Self-test only through srm; no system rm interception is required.
   t=$(mktemp -d); touch "$t/selftest"
@@ -339,7 +539,7 @@ do_install() {
   echo "--- self-test: expect .selftest.<ts>.delete below ---"; ls -a "$t"
   tail -n1 "$AUDIT_LOG"
   "$real_rm" -rf -- "$t"
-  echo "Installed $SRM_BIN. System rm is unchanged; test with: srm <path>"
+  echo "Installed $SRM_BIN and $MAN_FILE. System rm is unchanged; try: srm --help"
 }
 
 # =============================================================================
@@ -378,6 +578,7 @@ do_status() {
   if is_diverted; then echo "rm: routed through srm (original at $RM_REAL)"; else echo "rm: using system rm directly"; fi
   [ -e "$PURGE_BIN" ] && echo "purge: installed at $PURGE_BIN" || echo "purge: not installed"
   [ -e "$CRON_FILE" ] && echo "cron: installed at $CRON_FILE" || echo "cron: not installed"
+  [ -e "$MAN_FILE" ] && echo "man page: installed at $MAN_FILE" || echo "man page: not installed"
 }
 
 do_purge() {
@@ -387,15 +588,17 @@ do_purge() {
 
 do_uninstall() {
   do_restore_system_rm
-  /usr/bin/rm -f -- "$SRM_BIN" "$PURGE_BIN" "$CRON_FILE"
+  /usr/bin/rm -f -- "$SRM_BIN" "$PURGE_BIN" "$CRON_FILE" "$MAN_FILE"
   restore_latest "$SRM_BIN"
   restore_latest "$PURGE_BIN"
   restore_latest "$CRON_FILE"
+  restore_latest "$MAN_FILE"
   echo "srm setup removed. Audit logs and soft-deleted files are kept."
 }
 
 usage() {
   printf 'Usage: %s {install|use-srm-for-rm|restore-system-rm|status|purge|uninstall}\n' "$0"
+  printf 'Run %s --help for command descriptions.\n' "$0"
 }
 
 case "${1:-}" in

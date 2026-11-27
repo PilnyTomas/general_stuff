@@ -16,10 +16,17 @@ my_grep_search.sh - shortcut for searching text in files
 - ocd.sh - script for setting up OCD and GDB for ESP (if you don't know what those shortcuts mean, it probably looks funny)
 - pre-commit - arduino-esp32 checker which compiles changed examples and libraries for all chips and prevents commit if errors occur.
 - serial.sh - simply open serial monitor for ESP32 as it would an Arduinio IDE - but in terminal, so you can have more of them.
-- soft_rm_setup.sh - installs a standalone `srm` soft-delete command; system `rm` interception is an explicit second step.
+- soft_rm_setup.sh - installs a standalone `srm` soft-delete command; system `rm` interception is an explicit second step. Run `bash soft_rm_setup.sh --help` for installer commands.
 - switch.sh - my developer script which is changing arduino fork that will be actually used for compilation in Arduino IDE
 
 
 debug_and_commit folder
 - precommit.sh - backup work-in-progress file and remove all debug outputs.
 - aftercommit.sh - simple restore backup file with debug outputs
+
+### `srm` quick start
+
+- `srm path/to/file` soft-deletes the file in place; `srm --help` lists options.
+- `srm --restore path/to/file` restores the newest matching version; `srm --restore path/to/.file.timestamp.delete` restores that exact object. Both refuse to overwrite an existing destination.
+- `man srm` shows the installed manual page.
+- Soft-deleted items are automatically purged after 30 days. Run `bash soft_rm_setup.sh status` to check setup, and `bash soft_rm_setup.sh purge` to run the purge now.
